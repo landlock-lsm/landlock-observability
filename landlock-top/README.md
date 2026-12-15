@@ -1,13 +1,13 @@
-# lltop
+# landlock-top
 
-lltop is an interactive and batch monitor for Landlock. It uses the
+landlock-top is an interactive and batch monitor for Landlock. It uses the
 landlock-observability library to attach the BPF collector,
 reconstruct partial domain and ruleset state, and aggregate repeated denials.
 The minimum supported Rust version is 1.88.
 
 ## Supported Linux versions
 
-lltop requires the corrected Landlock tracepoint contract planned for upstream
+landlock-top requires the corrected Landlock tracepoint contract planned for upstream
 Linux v7.3-rc5 and later kernels with all required Landlock tracepoints and
 BPF/BTF features. Earlier upstream kernels, including the v7.3-rc1 preview
 contract, and partial backports are unsupported. Older vendor kernels with a
@@ -24,17 +24,17 @@ complete corrected-contract backport may work but are not tested in CI.
 > collector queue and denial aggregator do not bound `State`.
 
 The collector has the runtime requirements documented in the root README.
-`lltop` minimizes credentials near process entry while still single-threaded,
+`landlock-top` minimizes credentials near process entry while still single-threaded,
 retains only `CAP_BPF` and `CAP_PERFMON` during synchronous BPF preparation,
 and starts its worker only after all capabilities have been removed and
 verified. Starting it therefore requires those setup capabilities plus
 `CAP_SETPCAP` when the initial capability bounding set is nonempty. The
-dependency embeds a separately executing GPL-2.0-only BPF program; lltop
+dependency embeds a separately executing GPL-2.0-only BPF program; landlock-top
 itself is available under MIT or Apache-2.0.
 
 ## Interactive mode
 
-Run `sudo lltop` without arguments to open the terminal interface. Its Domains,
+Run `sudo landlock-top` without arguments to open the terminal interface. Its Domains,
 Denials, Rulesets, and Stats tabs preserve selection by semantic object identity
 while live observations reorder rows. Selecting a row opens a 40/60 list and
 detail split; Enter on a domain follows its known frozen ruleset. Partial
@@ -84,11 +84,11 @@ is conservatively armed before the enablement sequence is written.
 Batch mode remains explicit:
 
 ```console
-sudo lltop --batch
+sudo landlock-top --batch
 ```
 
-After the collector has loaded and all programs have attached, lltop writes and
-flushes an exact `LLTOP_READY` line on standard error. Consumers should ignore
+After the collector has loaded and all programs have attached, landlock-top writes and
+flushes an exact `LANDLOCK_TOP_READY` line on standard error. Consumers should ignore
 preparation diagnostics and begin the operation they want to observe only after
 reading that line.
 
@@ -116,7 +116,7 @@ learn the value. `no_new_privs=?` means no enforcement has been observed, `1`
 means all latest per-observed-TID enforcement values have it set, and `0` means
 at least one latest observed value lacks it. This is weakest-wins observed state,
 not a live-thread ratio. Missing `no_new_privs` means privilege gain is possible;
-lltop does not infer a particular capability or claim an escape from a Landlock
+landlock-top does not infer a particular capability or claim an escape from a Landlock
 domain. `tracee_domain`, `target_domain`, and `peer_domain` occur on ptrace,
 signal, and abstract UNIX socket denials respectively; their value is `0` when
 the tracee, target, or peer was unsandboxed.
@@ -162,8 +162,8 @@ retain the historical observed fact without presenting a live status warning.
 Normal workspace test runs exercise formatting and protocol behavior without
 loading BPF. The end-to-end `batch_integration` test is explicitly ignored
 because it needs the fixed ABI 11 x86_64 guest and BPF privileges. It launches
-the Cargo-built `lltop --batch` binary without a terminal, waits for
-`LLTOP_READY`, and runs a hermetic Landlock scenario:
+the Cargo-built `landlock-top --batch` binary without a terminal, waits for
+`LANDLOCK_TOP_READY`, and runs a hermetic Landlock scenario:
 
 ```console
 ./landlock-test-tools/x86-run.sh /path/to/bzImage -- \
@@ -173,6 +173,6 @@ the Cargo-built `lltop --batch` binary without a terminal, waits for
 
 A missing or different ABI value is an error. Running the ignored test directly
 on a normal host is not supported. The fixed-kernel workflow builds and locates
-the exact test once on the host. Cargo builds `lltop` for the integration test
+the exact test once on the host. Cargo builds `landlock-top` for the integration test
 and embeds its exact path, then the workflow invokes the test directly in a
 fresh guest through the pinned x86 runner.

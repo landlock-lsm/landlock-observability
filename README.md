@@ -60,11 +60,11 @@ cargo build --locked
 ```
 
 The project also provides
-[lltop](https://github.com/landlock-lsm/landlock-observability/tree/main/landlock-top),
+[landlock-top](https://github.com/landlock-lsm/landlock-observability/tree/main/landlock-top),
 an interactive and batch monitor. After satisfying the runtime requirements
-below, run `lltop` without arguments for its terminal interface, or run
-`lltop --batch` for the stable line protocol. Batch mode reports
-collector readiness as `LLTOP_READY` on flushed standard error, then writes
+below, run `landlock-top` without arguments for its terminal interface, or run
+`landlock-top --batch` for the stable line protocol. Batch mode reports
+collector readiness as `LANDLOCK_TOP_READY` on flushed standard error, then writes
 immediately flushed records to standard output when relevant reconstructed
 state changes:
 
@@ -96,7 +96,7 @@ Access masks preserve all 64 bits; unknown access bits remain numeric. Every
 whitespace-free token; separators captured within paths or command names remain
 byte-escaped. The complete protocol—including target summaries, access-name
 categories, counter semantics, age formatting, and readiness ordering—is
-specified in the lltop README.
+specified in the landlock-top README.
 
 A normal `cargo test --locked` run does not load BPF.  The `kernel_events`
 integration test is explicitly ignored in normal Cargo runs because it requires

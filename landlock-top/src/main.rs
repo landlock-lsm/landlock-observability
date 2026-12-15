@@ -34,7 +34,7 @@ use landlock_observability::collector::{
 use landlock_observability::privilege::Privileges;
 
 const RECEIVE_TIMEOUT: Duration = Duration::from_millis(100);
-const READY_SIGNAL: &str = "LLTOP_READY";
+const READY_SIGNAL: &str = "LANDLOCK_TOP_READY";
 
 enum Mode {
     Batch,
@@ -56,7 +56,7 @@ fn write_diagnostic<W: Write, E: fmt::Display + ?Sized>(
     prefix: &str,
     error: &E,
 ) -> io::Result<()> {
-    writeln!(output, "lltop: {prefix}{error}")?;
+    writeln!(output, "landlock-top: {prefix}{error}")?;
     output.flush()
 }
 
@@ -177,7 +177,7 @@ mod tests {
     fn diagnostics_use_fallible_writes_and_flushes() {
         let mut output = Vec::new();
         write_diagnostic(&mut output, "warning: ", &TestError("problem")).unwrap();
-        assert_eq!(output, b"lltop: warning: problem\n");
+        assert_eq!(output, b"landlock-top: warning: problem\n");
     }
 
     #[test]

@@ -375,7 +375,7 @@ jobs:
           "$KERNEL_EVENTS_EXECUTABLE" \
           --ignored --exact kernel_events --test-threads 1
 
-    - name: Run lltop batch integration test in a fresh integration guest
+    - name: Run landlock-top batch integration test in a fresh integration guest
       run: |
         ./landlock-test-tools/x86-run.sh \
           "$KERNEL_OUTPUT/arch/x86/boot/bzImage" -- \

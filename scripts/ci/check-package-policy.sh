@@ -13,10 +13,10 @@ rustup run stable cargo metadata --locked --no-deps --format-version 1 |
 		($msrvs | length) == 1 and
 		($msrvs[0] != null) and
 		(
-			([.packages[] | select(.name == "lltop")] | length) == 0 or
+			([.packages[] | select(.name == "landlock-top")] | length) == 0 or
 			([
 				.packages[]
-				| select(.name == "lltop")
+				| select(.name == "landlock-top")
 				| .dependencies[]
 				| select(.name == "landlock-observability")
 				| .req

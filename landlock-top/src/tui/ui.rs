@@ -263,7 +263,7 @@ pub(super) fn draw(frame: &mut Frame<'_>, app: &mut App, model: &ObservationMode
             .block(
                 Block::default()
                     .borders(Borders::ALL)
-                    .title(" lltop ")
+                    .title(" landlock-top ")
                     .title_bottom(Line::from(status).right_aligned()),
             ),
         tabs_area,

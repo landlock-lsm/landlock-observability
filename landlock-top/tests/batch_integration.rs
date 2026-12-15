@@ -77,7 +77,7 @@ struct Monitor {
 
 impl Monitor {
     fn spawn() -> Result<Self, Box<dyn Error>> {
-        let child = Command::new(env!("CARGO_BIN_EXE_lltop"))
+        let child = Command::new(env!("CARGO_BIN_EXE_landlock-top"))
             .arg("--batch")
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
@@ -88,12 +88,12 @@ impl Monitor {
             .child
             .stdout
             .take()
-            .ok_or("lltop stdout was not piped")?;
+            .ok_or("landlock-top stdout was not piped")?;
         let stderr = child
             .child
             .stderr
             .take()
-            .ok_or("lltop stderr was not piped")?;
+            .ok_or("landlock-top stderr was not piped")?;
         let (sender, lines) = mpsc::channel();
         let readers = vec![
             drain_lines(Stream::Stdout, stdout, sender.clone()),
@@ -113,10 +113,12 @@ impl Monitor {
             let (stream, line) = self.recv_before(deadline)?;
             let line = line?;
             match stream {
-                Stream::Stderr if line == "LLTOP_READY" => return Ok(()),
+                Stream::Stderr if line == "LANDLOCK_TOP_READY" => return Ok(()),
                 Stream::Stderr => self.stderr.push(line),
                 Stream::Stdout => {
-                    return Err(format!("lltop emitted stdout before readiness: {line:?}").into())
+                    return Err(
+                        format!("landlock-top emitted stdout before readiness: {line:?}").into(),
+                    )
                 }
             }
         }
@@ -138,7 +140,9 @@ impl Monitor {
             self.child.terminate()?;
         }
         for reader in self.readers.drain(..) {
-            reader.join().map_err(|_| "lltop output reader panicked")?;
+            reader
+                .join()
+                .map_err(|_| "landlock-top output reader panicked")?;
         }
         for (stream, line) in self.lines.try_iter() {
             let line = line?;
@@ -150,14 +154,14 @@ impl Monitor {
             }
         }
         if let Some(status) = unexpected_status {
-            return Err(format!("lltop exited unexpectedly with {status}").into());
+            return Err(format!("landlock-top exited unexpectedly with {status}").into());
         }
         if self
             .stderr
             .iter()
-            .any(|line| line.starts_with("lltop: ") || line.contains("panicked at"))
+            .any(|line| line.starts_with("landlock-top: ") || line.contains("panicked at"))
         {
-            return Err(format!("lltop reported an error: {:#?}", self.stderr).into());
+            return Err(format!("landlock-top reported an error: {:#?}", self.stderr).into());
         }
         Ok(std::mem::take(&mut self.stderr))
     }
@@ -203,7 +207,7 @@ impl Target {
             .arg("--exact")
             .arg("batch_integration")
             .arg("--nocapture")
-            .env("LLTOP_TEST_MODE", "target")
+            .env("LANDLOCK_TOP_TEST_MODE", "target")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .spawn()?;
@@ -368,7 +372,7 @@ fn run_scenario() -> Result<(u32, HashMap<String, String>), Box<dyn Error>> {
         .arg("--exact")
         .arg("batch_integration")
         .arg("--nocapture")
-        .env("LLTOP_TEST_MODE", "scenario")
+        .env("LANDLOCK_TOP_TEST_MODE", "scenario")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .spawn()?;
@@ -436,7 +440,10 @@ fn named_fields_for_record(
 }
 
 fn parse_record(line: &str) -> Result<Record, Box<dyn Error>> {
-    let kind = line.split_whitespace().next().ok_or("empty lltop record")?;
+    let kind = line
+        .split_whitespace()
+        .next()
+        .ok_or("empty landlock-top record")?;
     let fields = named_fields_for_record(line, kind == "STATS")?;
     let required: &[&str] = match kind {
         "DOMAIN" => &["domain", "parent", "ruleset", "creator", "no_new_privs"],
@@ -460,7 +467,7 @@ fn parse_record(line: &str) -> Result<Record, Box<dyn Error>> {
             "signal",
             "abstract_unix",
         ],
-        _ => return Err(format!("unknown lltop record type: {line:?}").into()),
+        _ => return Err(format!("unknown landlock-top record type: {line:?}").into()),
     };
     for name in required {
         if !fields.contains_key(*name) {
@@ -702,10 +709,10 @@ fn batch_integration() -> Result<(), Box<dyn Error>> {
         Err(error) => return Err(error.into()),
     }
 
-    match env::var("LLTOP_TEST_MODE") {
+    match env::var("LANDLOCK_TOP_TEST_MODE") {
         Ok(mode) if mode == "target" => target_helper(),
         Ok(mode) if mode == "scenario" => scenario_helper(),
-        Ok(mode) => Err(format!("unknown LLTOP_TEST_MODE: {mode}").into()),
+        Ok(mode) => Err(format!("unknown LANDLOCK_TOP_TEST_MODE: {mode}").into()),
         Err(env::VarError::NotPresent) => parent_test(),
         Err(error) => Err(error.into()),
     }
