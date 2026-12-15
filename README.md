@@ -118,6 +118,14 @@ runs the test as the invoking UID while preserving capabilities.  It requires
 
 This privileged test is intentionally not attempted directly on the host.
 
+## Installation
+
+To install `landlock-top` from this checkout:
+
+```console
+cargo install --locked --path landlock-top
+```
+
 ## Runtime requirements
 
 Creating a `Collector` loads BPF into the running kernel and attaches tracing
@@ -340,3 +348,8 @@ the applicable copyright and license notices and provide the corresponding BPF
 source with distributed binaries as required.  See `COPYRIGHT`, `LICENSE-MIT`,
 `LICENSE-APACHE`, `LICENSE-GPL`, and the per-file SPDX identifiers for the exact
 notices and boundaries.
+
+## Migration from `lltop`
+
+Use `landlock-top` instead of `lltop`. If you installed `lltop` with Cargo,
+remove it with `cargo uninstall lltop`.
