@@ -172,7 +172,7 @@ capture_path(char dst[PATH_MAX_LEN], __u8 *bytes_omitted, const char *source)
 	length = bpf_probe_read_kernel_str(buffer, sizeof(buffer), source);
 	if (length < 0)
 		return 0;
-	__builtin_memcpy(dst, buffer, PATH_MAX_LEN);
+	__builtin_memcpy_inline(dst, buffer, PATH_MAX_LEN);
 	*bytes_omitted = length > PATH_MAX_LEN + 1;
 	return 1;
 }
