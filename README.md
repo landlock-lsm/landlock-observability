@@ -60,7 +60,7 @@ cargo build --locked
 ```
 
 The project also provides
-[lltop](https://github.com/landlock-lsm/landlock-observability/tree/main/lltop),
+[lltop](https://github.com/landlock-lsm/landlock-observability/tree/main/landlock-top),
 an interactive and batch monitor. After satisfying the runtime requirements
 below, run `lltop` without arguments for its terminal interface, or run
 `lltop --batch` for the stable line protocol. Batch mode reports

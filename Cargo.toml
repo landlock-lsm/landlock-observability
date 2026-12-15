@@ -36,5 +36,5 @@ path = "tests/privilege_lifecycle.rs"
 harness = false
 
 [workspace]
-members = ["lltop"]
+members = ["landlock-top"]
 resolver = "2"
