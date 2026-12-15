@@ -206,18 +206,21 @@ jobs:
       run: rustup run stable cargo fmt --all -- --check
 
     - name: Build all targets
-      run: rustup run stable cargo build --locked --workspace --all-targets
-
-    - name: Compile README examples
       run: |
-        rustup run stable rustdoc \
-          --edition 2021 \
-          --test README.md \
-          -L dependency=target/debug/deps \
-          --extern landlock_observability=target/debug/liblandlock_observability.rlib
+        rustup run stable cargo build --locked --workspace --all-targets \
+          --message-format=json-render-diagnostics > "$RUNNER_TEMP/cargo-artifacts.json"
+
+    - name: Test documentation examples
+      run: rustup run stable cargo test --locked --doc -p landlock-observability
 
     - name: Check BPF target endianness
-      run: ./scripts/ci/check-bpf-endianness.sh
+      run: |
+        build_script=$(jq -ers --arg manifest "$GITHUB_WORKSPACE/Cargo.toml" '
+          [ .[] | select(.reason == "compiler-artifact" and .manifest_path == $manifest
+                         and .target.kind == ["custom-build"]) | .filenames[] ] | unique
+          | if length == 1 then .[0] else error("expected one BPF build script") end
+        ' "$RUNNER_TEMP/cargo-artifacts.json")
+        ./scripts/ci/check-bpf-endianness.sh "$build_script"
 
     - name: Test all targets
       run: rustup run stable cargo test --locked --workspace --all-targets

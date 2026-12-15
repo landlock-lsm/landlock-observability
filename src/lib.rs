@@ -40,3 +40,7 @@ pub mod privilege;
 pub mod state;
 
 mod wire;
+
+#[cfg(doctest)]
+#[doc = include_str!("../README.md")]
+mod readme {}
