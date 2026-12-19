@@ -913,21 +913,37 @@ fn run_worker(
     let Some(resources) = resources else {
         return;
     };
+    poll_until_stopped(
+        &terminal,
+        &running,
+        &resources.output_full_pending,
+        &resources.callback_panic,
+        || resources.ring.poll(POLL_INTERVAL),
+    );
+}
+
+fn poll_until_stopped(
+    terminal: &mpsc::SyncSender<CollectorReceiveError>,
+    running: &AtomicBool,
+    output_full_pending: &AtomicBool,
+    callback_panic: &Mutex<Option<PanicPayload>>,
+    mut poll: impl FnMut() -> libbpf_rs::Result<()>,
+) {
     while running.load(Ordering::Acquire) {
-        let result = resources.ring.poll(POLL_INTERVAL);
+        let result = poll();
         // The callback is invoked through an extern-C frame, so inspect a
         // caught panic only after control has returned to Rust. Preserve an
         // already pending queue-loss notice before that terminal panic.
-        if report_callback_panic(
-            &terminal,
-            &resources.output_full_pending,
-            &resources.callback_panic,
-        ) {
+        if report_callback_panic(terminal, output_full_pending, callback_panic) {
             return;
         }
         if let Err(error) = result {
+            // A signal can interrupt the wait without breaking collection.
+            if error.kind() == libbpf_rs::ErrorKind::Interrupted {
+                continue;
+            }
             if running.load(Ordering::Acquire) {
-                if resources.output_full_pending.load(Ordering::Acquire) {
+                if output_full_pending.load(Ordering::Acquire) {
                     let _ = terminal.try_send(receive_error(
                         CollectorReceiveErrorKind::OutputQueueFull,
                         "one or more delivery entries were omitted",
@@ -947,6 +963,7 @@ fn run_worker(
 mod tests {
     use super::*;
     use crate::event::{Event, FreeRulesetEvent, KernelTimestamp, RulesetId, MIN_LANDLOCK_ID};
+    use rustix::io::Errno;
     use std::thread::{self, JoinHandle};
     use std::time::Instant;
 
@@ -1264,6 +1281,82 @@ mod tests {
         assert!(error.source().is_none());
     }
 
+    fn interrupted_poll() -> libbpf_rs::Result<()> {
+        Err(libbpf_rs::Error::from_raw_os_error(
+            Errno::INTR.raw_os_error(),
+        ))
+    }
+
+    #[test]
+    fn interrupted_poll_is_retried_before_reporting_a_terminal_failure() {
+        let (terminal, receiver) = mpsc::sync_channel(2);
+        let running = AtomicBool::new(true);
+        let output_full_pending = AtomicBool::new(true);
+        let callback_panic = Mutex::new(None);
+        let mut results = [
+            interrupted_poll(),
+            Ok(()),
+            Err(libbpf_rs::Error::from_raw_os_error(
+                Errno::INVAL.raw_os_error(),
+            )),
+        ]
+        .into_iter();
+        poll_until_stopped(
+            &terminal,
+            &running,
+            &output_full_pending,
+            &callback_panic,
+            || {
+                assert!(matches!(
+                    receiver.try_recv(),
+                    Err(mpsc::TryRecvError::Empty)
+                ));
+                results.next().expect("unexpected extra poll")
+            },
+        );
+
+        assert_eq!(results.len(), 0);
+        assert_eq!(
+            receiver.try_recv().unwrap().kind(),
+            CollectorReceiveErrorKind::OutputQueueFull
+        );
+        let error = receiver.try_recv().unwrap();
+        assert_eq!(error.kind(), CollectorReceiveErrorKind::PollFailure);
+        assert_eq!(
+            error
+                .source()
+                .unwrap()
+                .downcast_ref::<libbpf_rs::Error>()
+                .unwrap()
+                .kind(),
+            libbpf_rs::ErrorKind::InvalidInput,
+        );
+        assert!(matches!(
+            receiver.try_recv(),
+            Err(mpsc::TryRecvError::Empty)
+        ));
+    }
+
+    #[test]
+    fn interrupted_poll_rechecks_shutdown_before_retrying() {
+        let (terminal, receiver) = mpsc::sync_channel(1);
+        let running = AtomicBool::new(true);
+        poll_until_stopped(
+            &terminal,
+            &running,
+            &AtomicBool::new(false),
+            &Mutex::new(None),
+            || {
+                assert!(running.swap(false, Ordering::Release));
+                interrupted_poll()
+            },
+        );
+        assert!(matches!(
+            receiver.try_recv(),
+            Err(mpsc::TryRecvError::Empty)
+        ));
+    }
+
     #[test]
     fn worker_without_prepared_resources_returns_cleanly() {
         let (deliveries, delivery_receiver) = mpsc::sync_channel(1);
@@ -1296,25 +1389,43 @@ mod tests {
 
     #[test]
     fn callback_panic_report_follows_pending_queue_loss() {
+        for stop_during_poll in [false, true] {
+            assert_callback_panic_stops_polling(stop_during_poll);
+        }
+    }
+
+    fn assert_callback_panic_stops_polling(stop_during_poll: bool) {
         let panic_state = Mutex::new(None);
-        assert_eq!(
-            catch_callback_panic(&panic_state, || panic!("callback panic")),
-            -1
-        );
+        let running = AtomicBool::new(true);
         let output_full_pending = AtomicBool::new(true);
         let (terminal, receive) = mpsc::sync_channel(2);
 
-        assert!(report_callback_panic(
+        let mut polls = 0;
+        poll_until_stopped(
             &terminal,
+            &running,
             &output_full_pending,
-            &panic_state
-        ));
+            &panic_state,
+            || {
+                polls += 1;
+                assert_eq!(polls, 1, "callback panic must take priority over retry");
+                assert_eq!(
+                    catch_callback_panic(&panic_state, || panic!("callback panic")),
+                    -1
+                );
+                if stop_during_poll {
+                    running.store(false, Ordering::Release);
+                }
+                interrupted_poll()
+            },
+        );
+        assert_eq!(polls, 1);
         assert!(!output_full_pending.load(Ordering::Acquire));
         assert_eq!(
-            receive.recv().unwrap().kind(),
+            receive.try_recv().unwrap().kind(),
             CollectorReceiveErrorKind::OutputQueueFull
         );
-        let panic_error = receive.recv().unwrap();
+        let panic_error = receive.try_recv().unwrap();
         assert_eq!(panic_error.kind(), CollectorReceiveErrorKind::WorkerPanic);
         assert_eq!(
             panic_error
@@ -1330,6 +1441,7 @@ mod tests {
             &output_full_pending,
             &panic_state
         ));
+        assert!(matches!(receive.try_recv(), Err(mpsc::TryRecvError::Empty)));
     }
 
     #[test]
