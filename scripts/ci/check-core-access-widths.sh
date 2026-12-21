@@ -74,7 +74,8 @@ check_ruleset_version_reads()
 	local excerpt
 	local count
 	excerpt=$(grep -F -A1 "$marker" <<<"$dump")
-	count=$(grep -Ec 'r2 = 0x8$' <<<"$excerpt")
+	# A write to w2 zero-extends into r2, so either form passes 8 bytes.
+	count=$(awk '/[[:space:]][rw]2 = 0x8$/ { count++ } END { print count + 0 }' <<<"$excerpt")
 	if [[ $count != 5 ]]; then
 		printf 'error: expected five u64 CO-RE ruleset-version reads, found %s\n%s\n' \
 			"$count" "$excerpt" >&2
