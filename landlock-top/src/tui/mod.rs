@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
+mod clock;
 mod format;
 mod model;
 mod terminal;
@@ -31,11 +32,12 @@ const MAX_READY_EVENTS_PER_CYCLE: usize = 1024;
 const WHEEL_SCROLL_ROWS: isize = 3;
 
 pub(crate) fn run(mut collector: Collector) -> Result<(), Box<dyn Error>> {
+    let mut model = ObservationModel::new();
+    model.clock = clock::ClockAnchor::capture();
     let _session = TerminalSession::enter()?;
     let mut terminal = Terminal::new(CrosstermBackend::new(io::stdout()))?;
     terminal.clear()?;
     let mut app = App::new();
-    let mut model = ObservationModel::new();
 
     loop {
         if !app.paused {

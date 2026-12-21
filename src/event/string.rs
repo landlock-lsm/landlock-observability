@@ -134,6 +134,9 @@ impl Error for CapturedBytesError {}
 ///
 /// `bytes_omitted` records the precise producer state: it is true exactly when
 /// source bytes existed beyond [`Self::as_bytes()`].
+///
+/// [`fmt::Display`] escapes a literal ellipsis as `\u{2026}` and reserves a
+/// bare `…` for omitted source bytes, regardless of the capture origin.
 #[non_exhaustive]
 pub struct CapturedBytes<K: CapturedBytesOrigin> {
     bytes: Vec<u8>,
@@ -258,9 +261,12 @@ fn write_valid(formatter: &mut fmt::Formatter<'_>, valid: &str) -> fmt::Result {
                 | GeneralCategory::ParagraphSeparator
                 | GeneralCategory::SpaceSeparator
         );
+        // Landlock's ftrace output reserves a bare ellipsis by escaping
+        // non-ASCII bytes in octal. Keep ordinary Unicode readable here and
+        // escape the literal ellipsis using the Display character syntax.
         if character == '\\' {
             formatter.write_str("\\\\")?;
-        } else if character != ' ' && unsafe_category {
+        } else if character == '…' || (character != ' ' && unsafe_category) {
             write!(formatter, "\\u{{{:x}}}", u32::from(character))?;
         } else {
             write!(formatter, "{character}")?;
@@ -472,6 +478,43 @@ mod tests {
         );
         assert!(!complete.bytes_omitted());
         assert!(omitted.bytes_omitted());
+    }
+
+    #[test]
+    fn display_reserves_bare_ellipsis_across_capture_origins() {
+        let literal = "…".as_bytes();
+        let path = CapturedPath::new(literal.to_vec(), false).unwrap();
+        let command = CapturedCommand::new(literal.to_vec(), false).unwrap();
+        let name = CapturedAbstractUnixSocketName::new(literal.to_vec(), false).unwrap();
+        assert_eq!(path.to_string(), r"\u{2026}");
+        assert_eq!(command.to_string(), r"\u{2026}");
+        assert_eq!(name.to_string(), r"@\u{2026}");
+        assert_eq!(command.as_bytes(), literal);
+
+        let consecutive = CapturedCommand::new("……".as_bytes().to_vec(), false).unwrap();
+        assert_eq!(consecutive.to_string(), r"\u{2026}\u{2026}");
+        let written_escape = CapturedCommand::new(br"\u{2026}".to_vec(), false).unwrap();
+        assert_eq!(written_escape.to_string(), r"\\u{2026}");
+
+        let mut bytes = vec![b'x'; 253];
+        bytes.extend_from_slice(literal);
+        let escaped = format!("{}{}", "x".repeat(253), r"\u{2026}");
+        let complete = CapturedPath::new(bytes.clone(), false).unwrap();
+        let truncated = CapturedPath::new(bytes, true).unwrap();
+        assert_eq!(complete.to_string(), escaped);
+        assert_eq!(truncated.to_string(), format!("{escaped}…"));
+        assert_eq!(
+            format!("{truncated:?}"),
+            format!("CapturedPath {{ escaped: {escaped:?}, bytes_omitted: true }}")
+        );
+
+        let mut split = vec![b'x'; 254];
+        split.extend_from_slice(&literal[..2]);
+        let truncated = CapturedPath::new(split, true).unwrap();
+        assert_eq!(
+            truncated.to_string(),
+            format!("{}{}…", "x".repeat(254), r"\xe2\x80")
+        );
     }
 
     #[test]

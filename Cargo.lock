@@ -520,9 +520,11 @@ dependencies = [
 name = "landlock-top"
 version = "0.0.0"
 dependencies = [
+ "chrono",
  "crossterm",
  "landlock",
  "landlock-observability",
+ "libc",
  "ratatui",
  "tempfile",
  "wait-timeout",

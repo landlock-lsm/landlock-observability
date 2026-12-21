@@ -4,9 +4,10 @@ use landlock_observability::collector::{
     CollectorConfig, CollectorReceiveErrorKind, ReceiveTimeoutError, TryReceiveError,
 };
 use landlock_observability::event::{
-    BlockerType, CreateRulesetEvent, DenyScopeAbstractUnixSocketEvent, DomainId, DomainMembership,
-    EnforceDomainEvent, Event, FilesystemAccess, FilesystemBlockers, KernelTimestamp,
-    NetworkAccess, ProcessId, RulesetId, ScopeAccess, ThreadId, MIN_LANDLOCK_ID,
+    BlockerType, CapturedCommand, CapturedPath, CreateDomainEvent, CreateRulesetEvent,
+    DenyScopeAbstractUnixSocketEvent, DomainId, DomainMembership, EnforceDomainEvent, Event,
+    FilesystemAccess, FilesystemBlockers, KernelTimestamp, NetworkAccess, ProcessId, RulesetId,
+    ScopeAccess, ThreadId, MIN_LANDLOCK_ID,
 };
 use landlock_observability::state::{DomainParent, LifecycleState, RulesetVersion, State};
 
@@ -94,6 +95,49 @@ fn public_state_enums_are_exhaustive() {
     assert_eq!(membership_id(DomainMembership::Sandboxed(id)), Some(id));
     assert_eq!(lifecycle_name(LifecycleState::Allocated), "allocated");
     assert_eq!(lifecycle_name(LifecycleState::Deallocated), "deallocated");
+}
+
+#[test]
+fn domain_creation_builder_keeps_creator_metadata_optional() {
+    let complete = |builder: landlock_observability::event::CreateDomainEventBuilder| {
+        builder
+            .timestamp(KernelTimestamp::from_nanoseconds(1))
+            .ruleset_id(RulesetId::new(MIN_LANDLOCK_ID).unwrap())
+            .ruleset_version(0)
+            .domain_id(DomainId::new(MIN_LANDLOCK_ID + 1).unwrap())
+            .parent_id(None)
+            .creator_tgid(ProcessId::new(1).unwrap())
+            .creator_comm(CapturedCommand::new(b"fixture".to_vec(), false).unwrap())
+    };
+    let legacy = complete(CreateDomainEvent::builder()).build();
+    assert_eq!(legacy.creator_uid(), None);
+    assert_eq!(legacy.creator_exe(), None);
+    let invalid = complete(CreateDomainEvent::builder().creator_uid(u32::MAX)).build();
+    assert_eq!(invalid.creator_uid(), None);
+    let enriched = complete(CreateDomainEvent::builder().creator_uid(0))
+        .creator_exe(CapturedPath::new(b"/fixture/exe".to_vec(), false).unwrap())
+        .build();
+    assert_eq!(enriched.creator_uid(), Some(0));
+    assert_eq!(enriched.creator_exe().unwrap().as_bytes(), b"/fixture/exe");
+    for unavailable in [b"".as_slice(), b"(null)"] {
+        let event = complete(CreateDomainEvent::builder())
+            .creator_exe(CapturedPath::new(unavailable.to_vec(), false).unwrap())
+            .build();
+        assert_eq!(event.creator_exe(), None);
+    }
+}
+
+#[test]
+fn kernel_timestamps_can_retain_both_clocks() {
+    let monotonic_only = KernelTimestamp::from_nanoseconds(9);
+    assert_eq!(monotonic_only.as_nanoseconds(), 9);
+    assert_eq!(monotonic_only.tai_nanoseconds(), None);
+
+    let both = monotonic_only.with_tai_nanoseconds(1_800_000_037_000_000_000);
+    assert_eq!(both.as_nanoseconds(), 9);
+    assert_eq!(both.tai_nanoseconds(), Some(1_800_000_037_000_000_000));
+    assert_ne!(both, monotonic_only);
+    assert_ne!(both, monotonic_only.with_tai_nanoseconds(0));
 }
 
 #[test]

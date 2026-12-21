@@ -106,6 +106,10 @@ impl Batch {
     }
 
     fn process(&mut self, event: &Event) -> Vec<String> {
+        // Creator-only samples must not change batch domain discovery or counts.
+        if matches!(event, Event::ObserveDomainCreator(_)) {
+            return Vec::new();
+        }
         let affected_domains = affected_domain_ids(event);
         let previous_domains = affected_domains
             .iter()
@@ -504,7 +508,7 @@ mod tests {
         CapturedPath, CreateDomainEvent, DenialContext, DenyAccessFsEvent, DenyAccessNetEvent,
         DenyPtraceEvent, DenyScopeAbstractUnixSocketEvent, DenyScopeSignalEvent,
         EnforceDomainEvent, FreeDomainEvent, FreeRulesetEvent, HierarchySnapshot, KernelTimestamp,
-        ProcessId, ThreadId, MIN_LANDLOCK_ID,
+        ObserveDomainCreatorEvent, ProcessId, ThreadId, MIN_LANDLOCK_ID,
     };
 
     fn timestamp(seconds: u64) -> KernelTimestamp {
@@ -558,6 +562,31 @@ mod tests {
                 .pathname(captured(path))
                 .build(),
         )
+    }
+
+    #[test]
+    fn creator_only_observations_do_not_change_batch_output() {
+        let event = Event::ObserveDomainCreator(
+            ObserveDomainCreatorEvent::builder()
+                .timestamp(timestamp(1))
+                .domain_id(DomainId::new(MIN_LANDLOCK_ID + 0x10).unwrap())
+                .creator_uid(0)
+                .creator_exe(captured(b"/saved/exe"))
+                .build(),
+        );
+        let mut batch = Batch::new();
+        assert!(batch.process(&event).is_empty());
+        assert_eq!(batch.state.domain_count(), 0);
+        let denial = fs(2, 1, b"/path");
+        let mut baseline = Batch::new();
+        assert_eq!(batch.process(&denial), baseline.process(&denial));
+        assert!(batch.process(&event).is_empty());
+        let id = DomainId::new(MIN_LANDLOCK_ID + 0x10).unwrap();
+        let domain = batch.state.domain(id).unwrap();
+        assert_eq!(domain.creator_uid(), None);
+        assert_eq!(domain.creator_exe(), None);
+        let next = fs(3, 1, b"/path");
+        assert_eq!(batch.process(&next), baseline.process(&next));
     }
 
     #[test]
@@ -836,8 +865,13 @@ mod tests {
             escape(&CapturedPath::new(b"safe/path A=%,\\\n\x1b\xff".to_vec(), false).unwrap()),
             "safe/path\\x20A\\x3d\\x25\\x2c\\x5c\\x0a\\x1b\\xff"
         );
-        let omitted = CapturedPath::new(vec![b'p'; 256], true).unwrap();
-        assert_eq!(escape(&omitted), format!("{}…", "p".repeat(256)));
+        let mut path = "…".as_bytes().to_vec();
+        path.resize(256, b'p');
+        let omitted = CapturedPath::new(path, true).unwrap();
+        assert_eq!(
+            escape(&omitted),
+            format!("{}{}…", r"\xe2\x80\xa6", "p".repeat(253))
+        );
         let create = Event::CreateDomain(
             CreateDomainEvent::builder()
                 .timestamp(timestamp(1))
@@ -929,6 +963,29 @@ mod tests {
         decreasing.process(&fs(67, 4, b"/same"));
         let output = decreasing.process(&fs(2, 4, b"/same"));
         assert!(output[0].contains("count=2 age=0s same_exec=1 logged=0"));
+    }
+
+    #[test]
+    fn batch_age_and_records_are_unchanged_across_a_tai_step() {
+        let mut batch = Batch::new();
+        let event = |seconds, tai_seconds: u64| {
+            Event::DenyAccessFs(
+                DenyAccessFsEvent::builder()
+                    .timestamp(timestamp(seconds).with_tai_nanoseconds(tai_seconds * 1_000_000_000))
+                    .context(context(0x10, None, seconds))
+                    .blockers_type(BlockerType::FS_ACCESS)
+                    .blockers_access(FilesystemAccess::from_bits(4))
+                    .device(1)
+                    .inode(2)
+                    .pathname(captured(b"/tmp/file"))
+                    .build(),
+            )
+        };
+        batch.process(&event(2, 1_800_000_120));
+        assert_eq!(batch.process(&event(67, 1_800_000_060)), [
+            "DENIAL type=FS domain=100000010 blockers=FS:read_file target=/tmp/file count=2 age=1m5s same_exec=1 logged=0",
+            "STATS domains=1/1 denials=2 (fs=2 net=0 ptrace=0 signal=0 abstract_unix=0)",
+        ]);
     }
 
     #[test]

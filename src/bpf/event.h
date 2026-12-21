@@ -9,6 +9,12 @@
 #define ABSTRACT_UNIX_SOCKET_NAME_MAX_LEN 107
 #define EVENT_RING_SIZE (256 * 1024)
 
+enum creator_exe_capture {
+	CREATOR_EXE_UNAVAILABLE,
+	CREATOR_EXE_COMPLETE,
+	CREATOR_EXE_TRUNCATED,
+};
+
 enum event_type {
 	EVENT_CREATE_RULESET = 1,
 	EVENT_ADD_RULE_PATH_BENEATH,
@@ -22,6 +28,7 @@ enum event_type {
 	EVENT_FREE_DOMAIN,
 	EVENT_FREE_RULESET,
 	EVENT_ENFORCE_DOMAIN,
+	EVENT_OBSERVE_DOMAIN_CREATOR,
 };
 
 struct landlock_observability_event {
@@ -60,8 +67,20 @@ struct landlock_observability_event {
 			__u64 parent_id;
 			__u32 creator_tgid;
 			char creator_comm[TASK_COMM_LEN];
-			__u8 _tail_pad[4];
+			__u32 creator_uid;
+			__u8 creator_uid_present;
+			__u8 creator_exe_capture;
+			char creator_exe[PATH_MAX_LEN];
+			__u8 _tail_pad[6];
 		} create_domain;
+		struct {
+			__u64 domain_id;
+			__u32 uid;
+			__u8 uid_present;
+			__u8 exe_capture;
+			char exe[PATH_MAX_LEN];
+			__u8 _tail_pad[2];
+		} observe_domain_creator;
 		struct {
 			__u64 domain_id;
 			__u32 enforcing_tid;
@@ -159,6 +178,7 @@ struct landlock_observability_event {
 			__u64 ruleset_version;
 		} free_ruleset;
 	};
+	__u64 tai_ns;
 };
 
 #define ASSERT_FIELD(member, expected_offset, expected_size)                   \
@@ -184,6 +204,15 @@ _Static_assert(EVENT_DENY_SCOPE_ABSTRACT_UNIX_SOCKET == 9,
 _Static_assert(EVENT_FREE_DOMAIN == 10, "unexpected free-domain kind");
 _Static_assert(EVENT_FREE_RULESET == 11, "unexpected free-ruleset kind");
 _Static_assert(EVENT_ENFORCE_DOMAIN == 12, "unexpected enforce-domain kind");
+_Static_assert(EVENT_OBSERVE_DOMAIN_CREATOR == 13,
+	       "unexpected observe-domain-creator kind");
+ASSERT_FIELD(observe_domain_creator.domain_id, 16, 8);
+ASSERT_FIELD(observe_domain_creator.uid, 24, 4);
+ASSERT_FIELD(observe_domain_creator.uid_present, 28, 1);
+ASSERT_FIELD(observe_domain_creator.exe_capture, 29, 1);
+ASSERT_FIELD(observe_domain_creator.exe, 30, PATH_MAX_LEN);
+ASSERT_FIELD(observe_domain_creator._tail_pad, 286, 2);
+ASSERT_FIELD(observe_domain_creator, 16, 272);
 _Static_assert(sizeof(__u8) == 1, "unexpected __u8 width");
 _Static_assert(sizeof(__u32) == 4, "unexpected __u32 width");
 _Static_assert(sizeof(__u64) == 8, "unexpected __u64 width");
@@ -191,7 +220,7 @@ _Static_assert(sizeof(char) == 1, "unexpected char width");
 _Static_assert(ABSTRACT_UNIX_SOCKET_NAME_MAX_LEN ==
 		       sizeof(((struct sockaddr_un *)0)->sun_path) - 1,
 	       "unexpected abstract UNIX socket name capacity");
-_Static_assert(sizeof(struct landlock_observability_event) == 352,
+_Static_assert(sizeof(struct landlock_observability_event) == 360,
 	       "unexpected event size");
 _Static_assert(__alignof__(struct landlock_observability_event) == 8,
 	       "unexpected event alignment");
@@ -199,6 +228,7 @@ _Static_assert(__builtin_offsetof(struct landlock_observability_event,
 				  create_ruleset) == 16,
 	       "unexpected event union base");
 ASSERT_FIELD(timestamp_ns, 0, 8);
+ASSERT_FIELD(tai_ns, 352, 8);
 ASSERT_FIELD(type, 8, 1);
 ASSERT_FIELD(_pad, 9, 3);
 ASSERT_FIELD(_union_pad, 12, 4);
@@ -225,7 +255,11 @@ ASSERT_FIELD(create_domain.domain_id, 32, 8);
 ASSERT_FIELD(create_domain.parent_id, 40, 8);
 ASSERT_FIELD(create_domain.creator_tgid, 48, 4);
 ASSERT_FIELD(create_domain.creator_comm, 52, 16);
-ASSERT_FIELD(create_domain._tail_pad, 68, 4);
+ASSERT_FIELD(create_domain.creator_uid, 68, 4);
+ASSERT_FIELD(create_domain.creator_uid_present, 72, 1);
+ASSERT_FIELD(create_domain.creator_exe_capture, 73, 1);
+ASSERT_FIELD(create_domain.creator_exe, 74, 256);
+ASSERT_FIELD(create_domain._tail_pad, 330, 6);
 ASSERT_FIELD(enforce_domain.domain_id, 16, 8);
 ASSERT_FIELD(enforce_domain.enforcing_tid, 24, 4);
 ASSERT_FIELD(enforce_domain.complete, 28, 1);
@@ -275,7 +309,7 @@ ASSERT_FIELD(free_ruleset.ruleset_version, 24, 8);
 ASSERT_FIELD(create_ruleset, 16, 40);
 ASSERT_FIELD(add_rule_path_beneath, 16, 296);
 ASSERT_FIELD(add_rule_net_port, 16, 32);
-ASSERT_FIELD(create_domain, 16, 56);
+ASSERT_FIELD(create_domain, 16, 320);
 ASSERT_FIELD(enforce_domain, 16, 16);
 ASSERT_FIELD(deny_access_fs, 16, 336);
 ASSERT_FIELD(deny_access_net, 16, 80);

@@ -281,6 +281,8 @@ pub struct DomainState {
     parent: Option<DomainParent>,
     creator_tgid: Option<ProcessId>,
     creator_comm: Option<CapturedCommand>,
+    creator_uid: Option<(KernelTimestamp, u32)>,
+    creator_exe: Option<(KernelTimestamp, CapturedPath)>,
     ruleset: Option<RulesetVersion>,
     cumulative_denial_count: Option<u64>,
     final_denial_count: Option<u64>,
@@ -298,6 +300,8 @@ impl DomainState {
             parent: None,
             creator_tgid: None,
             creator_comm: None,
+            creator_uid: None,
+            creator_exe: None,
             ruleset: None,
             cumulative_denial_count: None,
             final_denial_count: None,
@@ -344,6 +348,22 @@ impl DomainState {
     /// Returns the captured creator command when known.
     pub const fn creator_comm(&self) -> Option<&CapturedCommand> {
         self.creator_comm.as_ref()
+    }
+
+    /// Returns the creator's observed real UID in the initial user namespace.
+    pub const fn creator_uid(&self) -> Option<u32> {
+        match self.creator_uid {
+            Some((_, uid)) => Some(uid),
+            None => None,
+        }
+    }
+
+    /// Returns the observed executable pathname saved at domain creation.
+    pub const fn creator_exe(&self) -> Option<&CapturedPath> {
+        match &self.creator_exe {
+            Some((_, exe)) => Some(exe),
+            None => None,
+        }
     }
 
     /// Returns the ruleset identity and version frozen into this domain, if known.
@@ -442,7 +462,10 @@ impl State {
     /// Applies one semantic observation.
     ///
     /// Updates are infallible and retain stronger facts already learned from
-    /// other event orderings.
+    /// other event orderings. For each of creator UID and executable, the
+    /// known value with the greatest observation timestamp wins across
+    /// creation and creator samples. The first known value applied wins on
+    /// equal timestamps; unknown values never clear a known value.
     pub fn apply(&mut self, event: &Event) {
         match event {
             Event::CreateRuleset(event) => {
@@ -550,6 +573,15 @@ impl State {
                 let replace = state.creation_timestamp.is_none_or(|timestamp| {
                     timestamp_value(event.timestamp()) >= timestamp_value(timestamp)
                 });
+                // For synthetic or replayed conflicts, take the newest known
+                // observation per field, keeping the first known value on ties.
+                let timestamp = event.timestamp();
+                if let Some(uid) = event.creator_uid() {
+                    update_creator_fact(&mut state.creator_uid, timestamp, || uid);
+                }
+                if let Some(exe) = event.creator_exe() {
+                    update_creator_fact(&mut state.creator_exe, timestamp, || exe.clone());
+                }
                 if replace {
                     state.creation_timestamp = Some(event.timestamp());
                     state.parent = Some(match event.parent_id() {
@@ -562,6 +594,18 @@ impl State {
                         event.ruleset_id(),
                         event.ruleset_version(),
                     ));
+                }
+            }
+            Event::ObserveDomainCreator(event) => {
+                let state = self.domains.entry(event.domain_id()).or_insert_with(|| {
+                    DomainState::new(event.domain_id(), LifecycleState::Allocated)
+                });
+                let timestamp = event.timestamp();
+                if let Some(uid) = event.creator_uid() {
+                    update_creator_fact(&mut state.creator_uid, timestamp, || uid);
+                }
+                if let Some(exe) = event.creator_exe() {
+                    update_creator_fact(&mut state.creator_exe, timestamp, || exe.clone());
                 }
             }
             Event::DenyAccessFs(event) => {
@@ -705,6 +749,19 @@ fn timestamp_value(timestamp: KernelTimestamp) -> u64 {
 fn update_latest_timestamp(current: &mut Option<KernelTimestamp>, candidate: KernelTimestamp) {
     if current.is_none_or(|value| timestamp_value(candidate) >= timestamp_value(value)) {
         *current = Some(candidate);
+    }
+}
+
+fn update_creator_fact<T>(
+    current: &mut Option<(KernelTimestamp, T)>,
+    timestamp: KernelTimestamp,
+    value: impl FnOnce() -> T,
+) {
+    if current
+        .as_ref()
+        .is_none_or(|(previous, _)| timestamp_value(timestamp) > timestamp_value(*previous))
+    {
+        *current = Some((timestamp, value()));
     }
 }
 
@@ -1235,6 +1292,9 @@ mod tests {
                     .build(),
             ),
         );
+        let inferred = state.domain(id).unwrap();
+        assert_eq!(inferred.creator_uid(), None);
+        assert_eq!(inferred.creator_exe(), None);
         apply(
             &mut state,
             Event::FreeDomain(
@@ -1256,6 +1316,8 @@ mod tests {
                     .parent_id(None)
                     .creator_tgid(pid(301))
                     .creator_comm(string(b"explicit"))
+                    .creator_uid(0)
+                    .creator_exe(string(b"/fixture/creator"))
                     .build(),
             ),
         );
@@ -1266,6 +1328,11 @@ mod tests {
         assert_eq!(domain.parent(), Some(DomainParent::Root));
         assert_eq!(domain.creator_tgid(), Some(pid(301)));
         assert_eq!(domain.creator_comm().unwrap().as_bytes(), b"explicit");
+        assert_eq!(domain.creator_uid(), Some(0));
+        assert_eq!(
+            domain.creator_exe().unwrap().as_bytes(),
+            b"/fixture/creator"
+        );
         assert_eq!(
             domain.ruleset(),
             Some(RulesetVersion::new(
@@ -1274,6 +1341,126 @@ mod tests {
             ))
         );
         assert_eq!(domain.cumulative_denial_count(), Some(50));
+
+        apply(
+            &mut state,
+            Event::CreateDomain(
+                CreateDomainEvent::builder()
+                    .timestamp(timestamp(10))
+                    .ruleset_id(RulesetId::new(MIN_LANDLOCK_ID + 6).unwrap())
+                    .ruleset_version(7)
+                    .domain_id(id)
+                    .parent_id(None)
+                    .creator_tgid(pid(301))
+                    .creator_comm(string(b"explicit"))
+                    .build(),
+            ),
+        );
+        let domain = state.domain(id).unwrap();
+        assert_eq!(domain.creator_uid(), Some(0));
+        assert_eq!(
+            domain.creator_exe().unwrap().as_bytes(),
+            b"/fixture/creator"
+        );
+    }
+
+    #[test]
+    fn creator_fields_keep_independent_observation_times() {
+        let id = DomainId::new(MIN_LANDLOCK_ID).unwrap();
+        let observe = |state: &mut State, time, uid, exe: Option<&[u8]>| {
+            let builder = CreateDomainEvent::builder()
+                .timestamp(timestamp(time))
+                .ruleset_id(RulesetId::new(MIN_LANDLOCK_ID + 1).unwrap())
+                .ruleset_version(0)
+                .domain_id(id)
+                .parent_id(None)
+                .creator_tgid(pid(301))
+                .creator_comm(string(b"creator"));
+            let builder = if let Some(uid) = uid {
+                builder.creator_uid(uid)
+            } else {
+                builder
+            };
+            let builder = if let Some(exe) = exe {
+                builder.creator_exe(string(exe))
+            } else {
+                builder
+            };
+            state.apply(&Event::CreateDomain(builder.build()));
+        };
+        let mut state = State::new();
+        observe(&mut state, 30, None, None);
+        observe(&mut state, 10, Some(1), Some(b"/old"));
+        observe(&mut state, 20, Some(0), None);
+        observe(&mut state, 15, Some(2), Some(b"/new"));
+        observe(&mut state, 15, None, Some(b"/same-time"));
+        let domain = state.domain(id).unwrap();
+        assert_eq!(domain.creation_timestamp(), Some(timestamp(30)));
+        assert_eq!(domain.creator_uid(), Some(0));
+        assert_eq!(domain.creator_exe().unwrap().as_bytes(), b"/new");
+    }
+
+    #[test]
+    fn creator_sample_replays_without_inventing_creation_or_reallocation() {
+        use crate::event::ObserveDomainCreatorEvent;
+
+        let mut state = State::new();
+        let id = DomainId::new(MIN_LANDLOCK_ID).unwrap();
+        let sample = |time| {
+            ObserveDomainCreatorEvent::builder()
+                .timestamp(timestamp(time))
+                .domain_id(id)
+        };
+        let first = Event::ObserveDomainCreator(
+            sample(20)
+                .creator_uid(0)
+                .creator_exe(string(b"/exe"))
+                .build(),
+        );
+        state.apply(&first);
+        state.apply(&first);
+        state.apply(&Event::ObserveDomainCreator(sample(40).build()));
+        let domain = state.domain(id).unwrap();
+        assert_eq!(domain.lifecycle(), LifecycleState::Allocated);
+        assert_eq!(domain.creation_timestamp(), None);
+        assert_eq!(domain.parent(), None);
+        assert_eq!(domain.ruleset(), None);
+        assert_eq!(domain.creator_tgid(), None);
+        assert_eq!(domain.creator_comm(), None);
+        assert_eq!(domain.cumulative_denial_count(), None);
+        assert_eq!(domain.enforcement_event_count(), 0);
+        assert_eq!(domain.creator_uid(), Some(0));
+        assert_eq!(domain.creator_exe().unwrap().as_bytes(), b"/exe");
+
+        state.apply(&Event::FreeDomain(
+            FreeDomainEvent::builder()
+                .timestamp(timestamp(50))
+                .domain_id(id)
+                .denial_count(2)
+                .build(),
+        ));
+        state.apply(&Event::ObserveDomainCreator(
+            sample(30).creator_uid(2).build(),
+        ));
+        state.apply(&Event::CreateDomain(
+            CreateDomainEvent::builder()
+                .timestamp(timestamp(10))
+                .ruleset_id(RulesetId::new(MIN_LANDLOCK_ID + 1).unwrap())
+                .ruleset_version(0)
+                .domain_id(id)
+                .parent_id(None)
+                .creator_tgid(pid(301))
+                .creator_comm(string(b"creator"))
+                .creator_uid(3)
+                .creator_exe(string(b"/older"))
+                .build(),
+        ));
+        let domain = state.domain(id).unwrap();
+        assert_eq!(domain.lifecycle(), LifecycleState::Deallocated);
+        assert_eq!(domain.creation_timestamp(), Some(timestamp(10)));
+        assert_eq!(domain.cumulative_denial_count(), Some(2));
+        assert_eq!(domain.creator_uid(), Some(2));
+        assert_eq!(domain.creator_exe().unwrap().as_bytes(), b"/exe");
     }
 
     #[test]

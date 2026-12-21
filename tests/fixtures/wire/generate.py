@@ -11,12 +11,13 @@ import argparse
 import struct
 from pathlib import Path
 
-SIZE = 352
+SIZE = 360
 
 
 def record(kind: int, timestamp: int, byte_order: str) -> bytearray:
     data = bytearray(SIZE)
     struct.pack_into(f"{byte_order}Q", data, 0, timestamp)
+    struct.pack_into(f"{byte_order}Q", data, 352, timestamp + 0x0708_090A_0B0C)
     data[8] = kind
     return data
 
@@ -81,6 +82,9 @@ def encoded_fixtures(byte_order: str, suffix: str) -> dict[str, bytes]:
     u64(data, 16, 0xA400000000000004, byte_order); u64(data, 24, 0x4500000445000004, byte_order)
     u64(data, 32, 0xD400000000000004, byte_order); u64(data, 40, 0, byte_order)
     u32(data, 48, 0x56000004, byte_order); fixed(data, 52, 16, b"15-byte-command\0")
+    u32(data, 68, 0x67001234, byte_order)
+    data[72] = 1; data[73] = 1
+    fixed(data, 74, 256, b"/fixture/creator\xff".ljust(256, b"\0"))
     out[f"04-domain-create-{suffix}.bin"] = bytes(data)
 
     data = record(5, 0x5500000000000005, byte_order); denial(data, 5, 1, 0, byte_order)
@@ -122,6 +126,13 @@ def encoded_fixtures(byte_order: str, suffix: str) -> dict[str, bytes]:
     u64(data, 16, 0xDC0000000000000C, byte_order); u32(data, 24, 0xCD00000C, byte_order)
     data[28] = 1; data[29] = 0; data[30] = 1
     out[f"12-domain-enforce-{suffix}.bin"] = bytes(data)
+
+    data = record(13, 0xDD0000000000000D, byte_order)
+    u64(data, 16, 0xDE0000000000000D, byte_order)
+    u32(data, 24, 0x01234567, byte_order)
+    data[28] = 1; data[29] = 1
+    fixed(data, 30, 256, b"/bin/creator\xff".ljust(256, b"\0"))
+    out[f"13-domain-creator-{suffix}.bin"] = bytes(data)
 
     return out
 

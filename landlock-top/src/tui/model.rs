@@ -6,6 +6,8 @@ use landlock_observability::aggregate::{AggregatedDenial, DenialAggregator, Deni
 use landlock_observability::event::{DomainId, Event, KernelTimestamp, Observation, RulesetId};
 use landlock_observability::state::{DomainParent, DomainState, LifecycleState, State};
 
+use super::clock::ClockAnchor;
+
 const KIND_COUNT: usize = 5;
 
 #[derive(Default)]
@@ -19,6 +21,7 @@ pub(super) struct ObservationModel {
     pub(super) denials: DenialAggregator,
     pub(super) stats: Stats,
     pub(super) latest_seen: KernelTimestamp,
+    pub(super) clock: Option<ClockAnchor>,
 }
 
 impl ObservationModel {
@@ -28,6 +31,7 @@ impl ObservationModel {
             denials: DenialAggregator::new(),
             stats: Stats::default(),
             latest_seen: KernelTimestamp::from_nanoseconds(0),
+            clock: None,
         }
     }
 

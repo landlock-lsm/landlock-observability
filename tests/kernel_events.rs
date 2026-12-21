@@ -6,10 +6,14 @@ use std::error::Error;
 use std::fs;
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{Ipv4Addr, SocketAddrV4, TcpListener, TcpStream};
+use std::os::fd::OwnedFd;
 use std::os::linux::fs::MetadataExt;
 use std::os::linux::net::SocketAddrExt;
 use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::os::unix::net::{SocketAddr, UnixListener, UnixStream};
+use std::os::unix::process::CommandExt;
+use std::path::PathBuf;
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 use std::sync::mpsc;
 use std::thread::{self, JoinHandle};
@@ -22,13 +26,15 @@ use landlock::{
 use landlock_observability::collector::{Collector, CollectorConfig};
 use landlock_observability::event::{
     BlockerType, Denial, DenialContext, DomainId, DomainMembership, EnforceDomainEvent, Event,
-    FilesystemAccess, NetworkAccess, RulesetId, ScopeAccess, ThreadId,
+    FilesystemAccess, NetworkAccess, Observation, RulesetId, ScopeAccess, ThreadId,
 };
 use landlock_observability::privilege::Privileges;
 use landlock_observability::state::{DomainParent, LifecycleState, RulesetVersion, State};
 use nix::errno::Errno;
 use nix::mount::{mount, MsFlags};
+use nix::sys::time::TimeValLike;
 use nix::sys::{ptrace, signal};
+use nix::time::{clock_gettime, ClockId};
 use nix::unistd::Pid;
 use wait_timeout::ChildExt;
 
@@ -105,8 +111,11 @@ impl std::ops::DerefMut for ProcessGuard {
 
 impl Drop for ProcessGuard {
     fn drop(&mut self) {
-        let _ = self.0.kill();
-        let _ = self.0.wait();
+        if self.0.kill().is_ok() {
+            let _ = self.0.wait();
+        } else {
+            let _ = self.0.try_wait();
+        }
     }
 }
 
@@ -284,7 +293,12 @@ fn wait_for_exit(
     if let Some(status) = child.wait_timeout(timeout)? {
         return Ok(status);
     }
-    let _ = child.kill();
+    child.kill().map_err(|error| {
+        format!(
+            "could not terminate child {} after its deadline: {error}",
+            child.id()
+        )
+    })?;
     let status = child.wait()?;
     Err(format!(
         "child {} missed its deadline and exited with {status}",
@@ -470,12 +484,17 @@ fn no_new_privs_tsync_helper(no_new_privs: bool) -> Result<(), Box<dyn Error>> {
 }
 
 fn has_cap_sys_admin() -> Result<bool, Box<dyn Error>> {
+    const CAP_SYS_ADMIN: u8 = 21;
+    has_effective_capability(CAP_SYS_ADMIN)
+}
+
+fn has_effective_capability(bit: u8) -> Result<bool, Box<dyn Error>> {
     let status = fs::read_to_string("/proc/self/status")?;
     let value = status
         .lines()
         .find_map(|line| line.strip_prefix("CapEff:\t"))
         .ok_or("missing CapEff in /proc/self/status")?;
-    Ok(u64::from_str_radix(value, 16)? & (1 << 21) != 0)
+    Ok(u64::from_str_radix(value, 16)? & (1 << bit) != 0)
 }
 
 fn no_new_privs_tsync_test(no_new_privs: bool) -> Result<(), Box<dyn Error>> {
@@ -665,6 +684,14 @@ fn correlated_event_kind(
         Event::FreeRuleset(value) => {
             (value.ruleset_id() == ruleset_id).then_some(ExpectedEventKind::FreeRuleset)
         }
+        Event::ObserveDomainCreator(value) => {
+            assert_ne!(
+                value.domain_id(),
+                domain_id,
+                "unexpected redundant creator sample"
+            );
+            None
+        }
         _ => return Err(format!("unhandled event variant: {event:?}").into()),
     };
     Ok(kind)
@@ -696,10 +723,252 @@ fn assert_context(
     assert_ne!(context.cumulative_denial_count(), 0);
 }
 
+fn creator_details_helper(late: bool) -> Result<(), Box<dyn Error>> {
+    use nix::unistd::{geteuid, getuid, setresuid, Uid};
+
+    let real = getuid();
+    let effective = Uid::from_raw(if real.as_raw() == 65534 { 65533 } else { 65534 });
+    setresuid(real, effective, effective)?;
+    assert_eq!(getuid(), real);
+    assert_eq!(geteuid(), effective);
+    let status = Ruleset::default()
+        .handle_access(AccessFs::ReadDir)?
+        .create()?
+        .restrict_self()?;
+    assert_eq!(status.ruleset, landlock::RulesetStatus::FullyEnforced);
+    if late {
+        io::stderr().write_all(b"R")?;
+        io::stdin().read_exact(&mut [0])?;
+        // Make both current values differ from the saved creator details.
+        setresuid(effective, effective, effective)?;
+        assert_ne!(getuid(), real);
+        let denier = env::var_os("LATE_CREATOR_DENIER").ok_or("missing denier path")?;
+        assert_ne!(env::current_exe()?.as_os_str(), denier);
+        return Err(Command::new(denier)
+            .args(["--ignored", "--exact", "kernel_events", "--nocapture"])
+            .env("KERNEL_EVENTS_MODE", "late-creator-denier")
+            .exec()
+            .into());
+    }
+    Ok(())
+}
+
+fn late_creator_denier() -> Result<(), Box<dyn Error>> {
+    for _ in 0..2 {
+        assert_eq!(
+            fs::read_dir("/").unwrap_err().raw_os_error(),
+            Some(Errno::EACCES as i32)
+        );
+    }
+    Ok(())
+}
+
+fn creator_details_test() -> Result<(), Box<dyn Error>> {
+    struct Scratch(PathBuf);
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    let timestamp = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
+    let scratch = PathBuf::from(format!("/tmp/llobs-{}-{timestamp}", std::process::id()));
+    fs::DirBuilder::new().mode(0o700).create(&scratch)?;
+    let scratch = Scratch(scratch);
+    let executable = env::current_exe()?;
+    let mut collector = RunningCollector::start(64)?;
+    for size in [255_usize, 256, 257] {
+        let prefix = scratch.0.as_os_str().as_bytes().len() + 1;
+        let path = scratch
+            .0
+            .join("x".repeat(size.checked_sub(prefix).ok_or("scratch path is too long")?));
+        fs::copy(&executable, &path)?;
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o700))?;
+        let mut child = ProcessGuard(
+            Command::new(&path)
+                .args([
+                    "--ignored",
+                    "--exact",
+                    "kernel_events",
+                    "--test-threads",
+                    "1",
+                ])
+                .env("KERNEL_EVENTS_MODE", "creator-details")
+                .stdin(Stdio::null())
+                .spawn()?,
+        );
+        let tgid = child.id();
+        let status = wait_for_exit(&mut child, DEADLINE)?;
+        assert!(
+            status.success(),
+            "creator details helper exited with {status}"
+        );
+        let deadline = Instant::now() + DEADLINE;
+        loop {
+            let now = Instant::now();
+            if now >= deadline {
+                return Err(format!("missing creation event for helper {tgid}").into());
+            }
+            let event = collector.recv_timeout(deadline.duration_since(now))?;
+            if let Event::CreateDomain(event) = event {
+                if event.creator_tgid().get() == tgid {
+                    assert_eq!(event.creator_uid(), Some(nix::unistd::getuid().as_raw()));
+                    let exe = event.creator_exe().expect("missing creator executable");
+                    assert_eq!(
+                        exe.as_bytes(),
+                        &path.as_os_str().as_bytes()[..size.min(256)]
+                    );
+                    assert_eq!(exe.bytes_omitted(), size > 256);
+                    break;
+                }
+            }
+        }
+    }
+    drop(collector);
+    let prefix = scratch.0.as_os_str().as_bytes().len() + 1;
+    let denier = scratch.0.join("denier");
+    fs::copy(&executable, &denier)?;
+    fs::set_permissions(&denier, fs::Permissions::from_mode(0o755))?;
+    // Expose the directory only after staging the files. Only the denier
+    // needs to be executable after the child changes all three UIDs.
+    fs::set_permissions(&scratch.0, fs::Permissions::from_mode(0o711))?;
+    late_creator_details_test(
+        &scratch.0.join(
+            "x".repeat(
+                257_usize
+                    .checked_sub(prefix)
+                    .ok_or("scratch path is too long")?,
+            ),
+        ),
+        &denier,
+    )
+}
+
+fn clock_samples() -> Result<[u64; 2], Box<dyn Error>> {
+    Ok([
+        u64::try_from(clock_gettime(ClockId::CLOCK_MONOTONIC)?.num_nanoseconds())?,
+        u64::try_from(clock_gettime(ClockId::CLOCK_TAI)?.num_nanoseconds())?,
+    ])
+}
+
+fn assert_event_clocks(event: &impl Observation, before: [u64; 2], after: [u64; 2]) {
+    // The BPF fast clock reads need not agree exactly with clock_gettime.
+    const SLOP: u64 = 1_000_000_000;
+    let timestamp = event.timestamp();
+    for (index, reading) in [
+        timestamp.as_nanoseconds(),
+        timestamp.tai_nanoseconds().expect("missing TAI reading"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let range = before[index].saturating_sub(SLOP)..=after[index].saturating_add(SLOP);
+        assert_ne!(reading, 0, "missing clock reading {index}");
+        assert!(
+            range.contains(&reading),
+            "clock {index}: {reading} outside {range:?}"
+        );
+    }
+}
+
+fn late_creator_details_test(
+    path: &std::path::Path,
+    denier: &std::path::Path,
+) -> Result<(), Box<dyn Error>> {
+    // The child deliberately changes all three UIDs before exec, so the
+    // runner must retain authority to terminate it on a timeout or unwind.
+    const CAP_KILL: u8 = 5;
+    if !has_effective_capability(CAP_KILL)? {
+        return Err("late creator fixture requires effective CAP_KILL".into());
+    }
+    let (mut channel, peer) = UnixStream::pair()?;
+    channel.set_read_timeout(Some(DEADLINE))?;
+    let mut child = ProcessGuard(
+        Command::new(path)
+            .args(["--ignored", "--exact", "kernel_events", "--nocapture"])
+            .env("KERNEL_EVENTS_MODE", "late-creator-details")
+            .env("LATE_CREATOR_DENIER", denier)
+            .stdin(Stdio::from(OwnedFd::from(peer.try_clone()?)))
+            .stderr(Stdio::from(OwnedFd::from(peer)))
+            .spawn()?,
+    );
+    let tgid = child.id();
+    let mut ready = [0];
+    if channel.read(&mut ready)? != 1 || ready != *b"R" {
+        return Err("late creator did not signal readiness".into());
+    }
+    let mut collector = RunningCollector::start(64)?;
+    let before = clock_samples()?;
+    channel.write_all(&[1])?;
+    assert!(wait_for_exit(&mut child, DEADLINE)?.success());
+
+    let mut state = State::new();
+    let mut domain_id = None;
+    let mut early_samples = HashSet::new();
+    let mut denials = 0;
+    let mut samples = 0;
+    let deadline = Instant::now() + DEADLINE;
+    loop {
+        let now = Instant::now();
+        if now >= deadline {
+            return Err(format!("missing events for late helper {tgid}: domain {domain_id:?}, {denials} denials, {samples} samples").into());
+        }
+        let event = collector.recv_timeout(deadline.duration_since(now))?;
+        state.apply(&event);
+        match &event {
+            Event::CreateDomain(event) => assert_ne!(event.creator_tgid().get(), tgid),
+            Event::DenyAccessFs(event)
+                if event.context().hierarchy().creator_tgid().get() == tgid =>
+            {
+                assert!(!event.context().same_exec());
+                assert_eq!(event.blockers_type(), BlockerType::FS_ACCESS);
+                assert_eq!(
+                    event.blockers_access(),
+                    filesystem_access(AccessFs::ReadDir)
+                );
+                assert_eq!(event.pathname().as_bytes(), b"/");
+                let id = event.context().hierarchy().domain_id();
+                assert!(!early_samples.contains(&id), "sample preceded the denial");
+                assert_eq!(*domain_id.get_or_insert(id), id);
+                denials += 1;
+            }
+            Event::ObserveDomainCreator(event) if Some(event.domain_id()) == domain_id => {
+                assert_event_clocks(event, before, clock_samples()?);
+                assert_eq!(denials, 1, "expected the sample after the first denial");
+                samples += 1;
+                assert_eq!(event.creator_uid(), Some(nix::unistd::getuid().as_raw()));
+                let exe = event
+                    .creator_exe()
+                    .expect("missing late creator executable");
+                assert_eq!(exe.as_bytes(), &path.as_os_str().as_bytes()[..256]);
+                assert!(exe.bytes_omitted());
+            }
+            Event::ObserveDomainCreator(event) if domain_id.is_none() => {
+                early_samples.insert(event.domain_id());
+            }
+            Event::FreeDomain(event) if Some(event.domain_id()) == domain_id => break,
+            _ => {}
+        }
+    }
+    assert_eq!(denials, 2);
+    assert_eq!(samples, 1);
+    let domain = state.domain(domain_id.unwrap()).unwrap();
+    assert_eq!(domain.creation_timestamp(), None);
+    assert_eq!(domain.ruleset(), None);
+    assert_eq!(domain.lifecycle(), LifecycleState::Deallocated);
+    assert_eq!(domain.creator_uid(), Some(nix::unistd::getuid().as_raw()));
+    assert_eq!(
+        domain.creator_exe().unwrap().as_bytes(),
+        &path.as_os_str().as_bytes()[..256]
+    );
+    Ok(())
+}
+
 fn parent_test() -> Result<(), Box<dyn Error>> {
     let mut collector = RunningCollector::start(4096)?;
     let executable = env::current_exe()?;
-    let mut child = Command::new(executable)
+    let before = clock_samples()?;
+    let mut child = Command::new(&executable)
         .arg("--ignored")
         .arg("--exact")
         .arg("kernel_events")
@@ -814,12 +1083,14 @@ fn parent_test() -> Result<(), Box<dyn Error>> {
         }
     };
 
+    let after = clock_samples()?;
     let mut denial_counts = Vec::new();
     let mut state = State::new();
     for event in &events {
         let Some(kind) = correlated_event_kind(event, ruleset_id, domain_id)? else {
             continue;
         };
+        assert_event_clocks(event, before, after);
         state.apply(event);
         match kind {
             ExpectedEventKind::CreateRuleset => {
@@ -870,6 +1141,11 @@ fn parent_test() -> Result<(), Box<dyn Error>> {
                 assert_eq!(value.parent_id(), None);
                 assert_eq!(value.creator_tgid().get(), creator_tgid);
                 assert_eq!(value.creator_comm().as_bytes(), creator_comm);
+                assert_eq!(value.creator_uid(), Some(nix::unistd::getuid().as_raw()));
+                let expected = executable.as_os_str().as_bytes();
+                let captured = value.creator_exe().expect("missing creator executable");
+                assert_eq!(captured.as_bytes(), &expected[..expected.len().min(256)]);
+                assert_eq!(captured.bytes_omitted(), expected.len() > 256);
             }
             ExpectedEventKind::EnforceDomain => {
                 let value = expect_event!(event, kind, EnforceDomain);
@@ -1063,12 +1339,16 @@ fn kernel_events() -> Result<(), Box<dyn Error>> {
         Ok(mode) if mode == "target" => target_helper(false),
         Ok(mode) if mode == "abstract-target" => target_helper(true),
         Ok(mode) if mode == "scenario" => scenario_helper(),
+        Ok(mode) if mode == "creator-details" => creator_details_helper(false),
+        Ok(mode) if mode == "late-creator-details" => creator_details_helper(true),
+        Ok(mode) if mode == "late-creator-denier" => late_creator_denier(),
         Ok(mode) if mode == "post-exec" => post_exec_helper(),
         Ok(mode) if mode == "nnp-tsync-1" => no_new_privs_tsync_helper(true),
         Ok(mode) if mode == "nnp-tsync-0" => no_new_privs_tsync_helper(false),
         Ok(mode) => Err(format!("unknown KERNEL_EVENTS_MODE: {mode}").into()),
         Err(env::VarError::NotPresent) => {
             parent_test()?;
+            creator_details_test()?;
             no_new_privs_tsync_test(true)?;
             if !has_cap_sys_admin()? {
                 return Err(

@@ -27,6 +27,8 @@ nix = { version = "0.31", default-features = false, features = [
     "process",
     "ptrace",
     "signal",
+    "time",
+    "user",
 ] }
 wait-timeout = "0.2.1"
 

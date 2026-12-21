@@ -58,7 +58,7 @@ distinct:
 | Domain and blocked-access rows | Structure | Group headings; they do not carry occurrence counts. |
 | Count | Aggregate | The saturating local count for this semantic denial target. |
 | `🔔` / `🔕` | Audit visibility | `🔔` is audit-visible (`logged=1`); `🔕` is trace-only (`logged=0`). The marker reflects the latest matching denial. |
-| Target | Identity | The escaped path, port, process, or peer represented by the row. Wrapped continuations remain aligned with this field. |
+| Target | Identity | The escaped path, port, process, or peer represented by the row. Wrapped continuations align with this field, with less indent if needed to leave room for the widest escape in the row. |
 | Row color and emphasis | Recency | Age of the latest observation, independently of audit visibility. |
 | Allocated and deallocated styles | Lifecycle knowledge | The strongest retained allocation or deallocation fact. |
 
@@ -66,14 +66,40 @@ The visibility column reserves two terminal cells. Its `🔔` and `🔕` constan
 are default-presentation, two-cell emoji, and tests enforce that width so a
 maintainer can safely replace either with a similar marker. Detail panes repeat
 the marker before the explicit `audit-visible` or `trace-only` text. Wrapping
-reuses ratatui's terminal-cell measurements, stays on UTF-8 character
-boundaries, and computes selected-row continuation indentation from the actual
-prefix width when the detail pane narrows the list.
+uses ratatui's grapheme cell widths, so it does not split a multi-code-point
+emoji. Selected-row continuation indentation follows the actual prefix width
+when the detail pane narrows the list.
 
-Recency styling is based on the newest kernel timestamp seen, with bands below
-1, 5, and 30 seconds. All captured strings are escaped before display, and long
-values wrap at comma-space, slash, or space boundaries with indented
-continuations.
+Creation and denial details show local date and time with a numeric UTC offset,
+for example `2027-01-15 09:00:12 +0100`. The offset is for the event's date,
+so it distinguishes the repeated hour when daylight saving ends. The display
+uses UTC (`+0000`) if the local representation is unavailable, including for
+historical UTC offsets with sub-minute precision. On narrow panes dates wrap
+between components; the creation date will not displace the enforcement warning
+or ruleset shortcut.
+
+These times are derived from the event's kernel TAI reading, so they include
+suspend and follow wall-clock steps. The monitor reads the kernel's TAI offset
+at startup. If that offset changes during a session (for example, at a leap
+second), restart the monitor to use the new offset. Samples taken during a
+clock update can also be imprecise. `?` means the event time cannot be shown.
+
+Recency styling still uses monotonic kernel time, which excludes suspend, with
+bands below 1, 5, and 30 seconds relative to the newest timestamp seen. All
+captured strings are escaped before display, and long values wrap at comma-space,
+slash, or space boundaries with indented continuations. Creator values and
+values containing an escaped literal ellipsis instead fill available columns
+without splitting escapes or graphemes.
+
+Domain details show the historical creator command, executable, PID, and UID
+in both Domains and Denials. The PID is the recorded TGID, not a link to a
+live process. The executable is the saved pathname in the creator's
+filesystem context, and the UID is the creator's real UID in the initial
+user namespace. Denials can recover creator details when collection starts
+after domain creation, without recovering the creation time. `?` means
+unknown. `…` means some bytes were omitted during capture or shortened for
+display. In a compact pane, the enforcement warning and ruleset shortcut
+take priority over creator details.
 
 Raw mode, alternate-screen state, and attempted mouse reporting are owned by an
 unwind-safe guard and restored on normal exit, errors, and panic. Mouse rollback
@@ -96,7 +122,9 @@ Standard output is a flushed, line-oriented stream. Changes produced by each
 event are emitted immediately and followed by one `STATS` line. Unchanged
 lifecycle observations do not repeat an identity; a domain is emitted again when
 newly learned facts change its record. Repeated denials emit only a changed
-aggregate count. Events that do not affect this protocol are silent.
+aggregate count. Events that do not affect this protocol are silent. For
+example, batch ignores separate creator samples after delivery, but those
+samples still share collection capacity with batch-visible events.
 Nonterminal malformed-sample and full-output-queue collector errors are warned
 about on standard error and collection continues; terminal polling or
 worker-stop errors end the process.

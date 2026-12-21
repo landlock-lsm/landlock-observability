@@ -16,6 +16,14 @@ struct {
 	__uint(max_entries, EVENT_RING_SIZE);
 } events SEC(".maps");
 
+/* A bounded, per-collector hint, not a record of what userspace received. */
+struct {
+	__uint(type, BPF_MAP_TYPE_LRU_HASH);
+	__uint(max_entries, 1024);
+	__type(key, __u64);
+	__type(value, __u8);
+} reported_creators SEC(".maps");
+
 static __always_inline void *alloc_event(void)
 {
 	struct landlock_observability_event *event;
@@ -24,6 +32,13 @@ static __always_inline void *alloc_event(void)
 	if (event)
 		__builtin_memset(event, 0, sizeof(*event));
 	return event;
+}
+
+static __always_inline void
+capture_event_time(struct landlock_observability_event *ev)
+{
+	ev->timestamp_ns = bpf_ktime_get_ns();
+	ev->tai_ns = bpf_ktime_get_tai_ns();
 }
 
 static __always_inline void submit_event(void *ev)
@@ -223,7 +238,7 @@ int BPF_PROG(handle_create_ruleset, const struct landlock_ruleset *ruleset)
 	if (!ev)
 		return 0;
 
-	ev->timestamp_ns = bpf_ktime_get_ns();
+	capture_event_time(ev);
 	ev->type = EVENT_CREATE_RULESET;
 	ev->create_ruleset.ruleset_id = BPF_CORE_READ(ruleset, id);
 	ev->create_ruleset.ruleset_version = BPF_CORE_READ(ruleset, version);
@@ -249,7 +264,7 @@ int BPF_PROG(handle_add_rule_path_beneath,
 	if (!ev)
 		return 0;
 
-	ev->timestamp_ns = bpf_ktime_get_ns();
+	capture_event_time(ev);
 	ev->type = EVENT_ADD_RULE_PATH_BENEATH;
 	ev->add_rule_path_beneath.ruleset_id = BPF_CORE_READ(ruleset, id);
 	ev->add_rule_path_beneath.ruleset_version =
@@ -280,7 +295,7 @@ int BPF_PROG(handle_add_rule_net_port, const struct landlock_ruleset *ruleset,
 	if (!ev)
 		return 0;
 
-	ev->timestamp_ns = bpf_ktime_get_ns();
+	capture_event_time(ev);
 	ev->type = EVENT_ADD_RULE_NET_PORT;
 	ev->add_rule_net_port.ruleset_id = BPF_CORE_READ(ruleset, id);
 	ev->add_rule_net_port.ruleset_version = BPF_CORE_READ(ruleset, version);
@@ -291,28 +306,101 @@ int BPF_PROG(handle_add_rule_net_port, const struct landlock_ruleset *ruleset,
 	return 0;
 }
 
+static __always_inline void
+capture_creator_details(__u32 *saved_uid, __u8 *uid_present, __u8 *exe_capture,
+			char *saved_exe,
+			const struct landlock_hierarchy *hierarchy)
+{
+	const struct landlock_details *details =
+		BPF_CORE_READ(hierarchy, details);
+	const char *exe;
+	__u8 omitted = 0;
+	__u32 uid;
+
+	if (!details)
+		return;
+
+	if (!BPF_CORE_READ_INTO(&uid, details, uid)) {
+		*saved_uid = uid;
+		*uid_present = 1;
+	}
+
+	/* Use the immutable, variable-length path saved by Landlock. */
+	exe = __builtin_preserve_access_index(&details->exe_path[0]);
+	if (capture_path(saved_exe, &omitted, exe))
+		*exe_capture =
+			omitted ? CREATOR_EXE_TRUNCATED : CREATOR_EXE_COMPLETE;
+}
+
+static __always_inline void remember_creator(__u64 domain_id)
+{
+	const __u8 reported = 1;
+
+	bpf_map_update_elem(&reported_creators, &domain_id, &reported,
+			    BPF_NOEXIST);
+}
+
+static __always_inline void
+submit_denial(struct landlock_observability_event *denial, __u64 domain_id,
+	      const struct landlock_hierarchy *hierarchy)
+{
+	struct landlock_observability_event *ev;
+
+	/* Prefer the denial when only one reservation fits. */
+	submit_event(denial);
+	if (bpf_map_lookup_elem(&reported_creators, &domain_id))
+		return;
+
+	ev = alloc_event();
+	if (!ev)
+		return;
+
+	capture_event_time(ev);
+	ev->type = EVENT_OBSERVE_DOMAIN_CREATOR;
+	ev->observe_domain_creator.domain_id = domain_id;
+	capture_creator_details(&ev->observe_domain_creator.uid,
+				&ev->observe_domain_creator.uid_present,
+				&ev->observe_domain_creator.exe_capture,
+				ev->observe_domain_creator.exe, hierarchy);
+	submit_event(ev);
+	/* A failed reservation can retry; races and eviction can duplicate. */
+	remember_creator(domain_id);
+}
+
 SEC("tp_btf/landlock_create_domain")
 int BPF_PROG(handle_create_domain, const struct landlock_domain *new_dom,
 	     const struct landlock_ruleset *ruleset)
 {
-	const struct landlock_hierarchy *parent;
+	const struct landlock_hierarchy *hierarchy, *parent;
 	struct landlock_observability_event *ev = alloc_event();
+	__u64 domain_id;
+	bool captured;
 
 	if (!ev)
 		return 0;
 
-	ev->timestamp_ns = bpf_ktime_get_ns();
+	hierarchy = BPF_CORE_READ(new_dom, hierarchy);
+	capture_event_time(ev);
 	ev->type = EVENT_CREATE_DOMAIN;
 	ev->create_domain.ruleset_id = BPF_CORE_READ(ruleset, id);
 	ev->create_domain.ruleset_version = BPF_CORE_READ(ruleset, version);
-	ev->create_domain.domain_id = BPF_CORE_READ(new_dom, hierarchy, id);
-	parent = BPF_CORE_READ(new_dom, hierarchy, parent);
+	ev->create_domain.domain_id = BPF_CORE_READ(hierarchy, id);
+	parent = BPF_CORE_READ(hierarchy, parent);
 	ev->create_domain.parent_id = parent ? BPF_CORE_READ(parent, id) : 0;
 	ev->create_domain.creator_tgid = bpf_get_current_pid_tgid() >> 32;
 	bpf_get_current_comm(ev->create_domain.creator_comm,
 			     sizeof(ev->create_domain.creator_comm));
+	capture_creator_details(&ev->create_domain.creator_uid,
+				&ev->create_domain.creator_uid_present,
+				&ev->create_domain.creator_exe_capture,
+				ev->create_domain.creator_exe, hierarchy);
+	domain_id = ev->create_domain.domain_id;
+	captured = ev->create_domain.creator_uid_present &&
+		   ev->create_domain.creator_exe_capture;
 
 	submit_event(ev);
+	if (captured)
+		remember_creator(domain_id);
 	return 0;
 }
 
@@ -325,7 +413,7 @@ int BPF_PROG(handle_enforce_domain, const struct landlock_domain *domain,
 	if (!ev)
 		return 0;
 
-	ev->timestamp_ns = bpf_ktime_get_ns();
+	capture_event_time(ev);
 	ev->type = EVENT_ENFORCE_DOMAIN;
 	ev->enforce_domain.domain_id = BPF_CORE_READ(domain, hierarchy, id);
 	/* The low 32 bits are the enforcing thread's TID. */
@@ -350,7 +438,7 @@ int BPF_PROG(handle_deny_access_fs, const struct landlock_hierarchy *hierarchy,
 	if (!ev)
 		return 0;
 
-	ev->timestamp_ns = bpf_ktime_get_ns();
+	capture_event_time(ev);
 	ev->type = EVENT_DENY_ACCESS_FS;
 	fill_deny_header(&ev->deny_access_fs.domain_id,
 			 &ev->deny_access_fs.parent_id,
@@ -371,7 +459,7 @@ int BPF_PROG(handle_deny_access_fs, const struct landlock_hierarchy *hierarchy,
 		return 0;
 	}
 
-	submit_event(ev);
+	submit_denial(ev, ev->deny_access_fs.domain_id, hierarchy);
 	return 0;
 }
 
@@ -389,7 +477,7 @@ int BPF_PROG(handle_deny_access_net, const struct landlock_hierarchy *hierarchy,
 	if (!ev)
 		return 0;
 
-	ev->timestamp_ns = bpf_ktime_get_ns();
+	capture_event_time(ev);
 	ev->type = EVENT_DENY_ACCESS_NET;
 	fill_deny_header(&ev->deny_access_net.domain_id,
 			 &ev->deny_access_net.parent_id,
@@ -404,7 +492,7 @@ int BPF_PROG(handle_deny_access_net, const struct landlock_hierarchy *hierarchy,
 			     &ev->deny_access_net.sport,
 			     &ev->deny_access_net.dport);
 
-	submit_event(ev);
+	submit_denial(ev, ev->deny_access_net.domain_id, hierarchy);
 	return 0;
 }
 
@@ -419,7 +507,7 @@ int BPF_PROG(handle_deny_ptrace, const struct landlock_hierarchy *hierarchy,
 	if (!ev)
 		return 0;
 
-	ev->timestamp_ns = bpf_ktime_get_ns();
+	capture_event_time(ev);
 	ev->type = EVENT_DENY_PTRACE;
 	fill_deny_header(&ev->deny_ptrace.domain_id, &ev->deny_ptrace.parent_id,
 			 &ev->deny_ptrace.creator_tgid,
@@ -433,7 +521,7 @@ int BPF_PROG(handle_deny_ptrace, const struct landlock_hierarchy *hierarchy,
 	ev->deny_ptrace.tracee_pid = BPF_CORE_READ(tracee, tgid);
 	BPF_CORE_READ_STR_INTO(&ev->deny_ptrace.tracee_comm, tracee, comm);
 
-	submit_event(ev);
+	submit_denial(ev, ev->deny_ptrace.domain_id, hierarchy);
 	return 0;
 }
 
@@ -449,7 +537,7 @@ int BPF_PROG(handle_deny_scope_signal,
 	if (!ev)
 		return 0;
 
-	ev->timestamp_ns = bpf_ktime_get_ns();
+	capture_event_time(ev);
 	ev->type = EVENT_DENY_SCOPE_SIGNAL;
 	fill_deny_header(&ev->deny_scope_signal.domain_id,
 			 &ev->deny_scope_signal.parent_id,
@@ -464,7 +552,7 @@ int BPF_PROG(handle_deny_scope_signal,
 	BPF_CORE_READ_STR_INTO(&ev->deny_scope_signal.target_comm, target,
 			       comm);
 
-	submit_event(ev);
+	submit_denial(ev, ev->deny_scope_signal.domain_id, hierarchy);
 	return 0;
 }
 
@@ -487,7 +575,7 @@ int BPF_PROG(handle_deny_scope_abstract_unix_socket,
 		return 0;
 	}
 
-	ev->timestamp_ns = bpf_ktime_get_ns();
+	capture_event_time(ev);
 	ev->type = EVENT_DENY_SCOPE_ABSTRACT_UNIX_SOCKET;
 	fill_deny_header(&ev->deny_scope_abstract_unix_socket.domain_id,
 			 &ev->deny_scope_abstract_unix_socket.parent_id,
@@ -503,7 +591,8 @@ int BPF_PROG(handle_deny_scope_abstract_unix_socket,
 	ev->deny_scope_abstract_unix_socket.peer_pid =
 		peer_pid ? BPF_CORE_READ(peer_pid, numbers[0].nr) : 0;
 
-	submit_event(ev);
+	submit_denial(ev, ev->deny_scope_abstract_unix_socket.domain_id,
+		      hierarchy);
 	return 0;
 }
 
@@ -515,7 +604,7 @@ int BPF_PROG(handle_free_domain, const struct landlock_hierarchy *hierarchy)
 	if (!ev)
 		return 0;
 
-	ev->timestamp_ns = bpf_ktime_get_ns();
+	capture_event_time(ev);
 	ev->type = EVENT_FREE_DOMAIN;
 	ev->free_domain.domain_id = BPF_CORE_READ(hierarchy, id);
 	ev->free_domain.denials = BPF_CORE_READ(hierarchy, num_denials.counter);
@@ -532,7 +621,7 @@ int BPF_PROG(handle_free_ruleset, const struct landlock_ruleset *ruleset)
 	if (!ev)
 		return 0;
 
-	ev->timestamp_ns = bpf_ktime_get_ns();
+	capture_event_time(ev);
 	ev->type = EVENT_FREE_RULESET;
 	ev->free_ruleset.ruleset_id = BPF_CORE_READ(ruleset, id);
 	ev->free_ruleset.ruleset_version = BPF_CORE_READ(ruleset, version);
